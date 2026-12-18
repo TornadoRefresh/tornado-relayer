@@ -1,6 +1,7 @@
 const fs = require('fs')
 const MerkleTree = require('@tornado/fixed-merkle-tree')
 const { TornadoFeeOracleV4, bump } = require('@tornado/tornado-oracles')
+const { defaultWithdrawalGasLimit } = require('@tornado/tornado-oracles/lib/config')
 const { Utils, Controller } = require('@tornado/anonymity-mining')
 
 const swapABI = require('../abis/swap.abi.json')
@@ -45,7 +46,12 @@ let txManager
 let controller
 let swap
 let minerContract
+// Glamsterdam (EIP-8037): Mainnet gas of a withdrawal to a never-used address (same table as classic-ui).
+// The fee check uses the value - 25%, the transaction gas limit is the value + 25%.
+const mainnetGas = { eth: 800000, dai: 950000, usdc: 950000, usdt: 950000, wbtc: 1100000, cdai: 1450000 }
 const feeOracle = new TornadoFeeOracleV4(netId, oracleRpcUrl)
+// Tip floor 0.05 gwei instead of the 3 gwei default of @tornado/gas-price-oracle (same as classic-ui)
+if (netId === 1) feeOracle.oracle.eip1559.configuration.minPriority = 0.05
 
 async function fetchTree() {
   const elements = await redis.get('tree:elements')
@@ -120,6 +126,7 @@ function checkFee({ data }) {
 async function checkTornadoFee({ args, contract }) {
   const { currency, amount, decimals } = getInstance(contract)
   const [userProvidedFee, refund] = [args[4], args[5]]
+  if (netId === 1) defaultWithdrawalGasLimit[1] = mainnetGas[currency]
 
   const ethPrice = await redis.hget('prices', currency)
   const relayerEstimatedFee = await feeOracle.calculateWithdrawalFeeViaRelayer(
@@ -219,12 +226,17 @@ async function getTxObject({ data }) {
       to: contract._address,
       data: calldata,
     }
-    const [gasPrice, gasLimit] = await Promise.all([
-      feeOracle.getGasPrice('relayer_withdrawal'),
+    const [gasParams, gasLimit] = await Promise.all([
+      feeOracle.getGasPriceParams(),
       feeOracle.getGasLimit(incompleteTx, 'relayer_withdrawal'),
     ])
+    // Always an EIP-1559 tx with room for base fee growth: maxFeePerGas = 2 * baseFee + tip
+    const tip = toBN(gasParams.maxPriorityFeePerGas || web3.utils.toWei('0.05', 'gwei'))
+    const price = toBN(gasParams.maxFeePerGas || gasParams.gasPrice)
+    const maxFee = price.add(price.sub(tip))
+    const fees = { maxFeePerGas: '0x' + maxFee.toString(16), maxPriorityFeePerGas: '0x' + tip.toString(16) }
 
-    return Object.assign({ gasLimit, gasPrice }, incompleteTx)
+    return Object.assign({ gasLimit, type: 2 }, fees, incompleteTx)
   } else {
     const method = data.type === jobType.MINING_REWARD ? 'reward' : 'withdraw'
     const calldata = minerContract.methods[method](data.proof, data.args).encodeABI()
