@@ -47,7 +47,7 @@ let swap
 let minerContract
 let lastWithdrawalQuoteGasPrice
 const MAINNET_GLAMSTERDAM_GAS_LIMIT = 800000
-const MAINNET_MIN_PRIORITY_GWEI = 0.3
+const MAINNET_MIN_PRIORITY_GWEI = 0.05
 const MAX_WITHDRAWAL_GAS_LIMIT = 2000000
 
 function parseMaxGasPriceConfig() {
