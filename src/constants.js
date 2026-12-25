@@ -1,7 +1,5 @@
 const jobType = Object.freeze({
   TORNADO_WITHDRAW: 'TORNADO_WITHDRAW',
-  MINING_REWARD: 'MINING_REWARD',
-  MINING_WITHDRAW: 'MINING_WITHDRAW',
 })
 
 const status = Object.freeze({
@@ -9,7 +7,6 @@ const status = Object.freeze({
   ACCEPTED: 'ACCEPTED',
   SENT: 'SENT',
   MINED: 'MINED',
-  RESUBMITTED: 'RESUBMITTED',
   CONFIRMED: 'CONFIRMED',
   FAILED: 'FAILED',
 })

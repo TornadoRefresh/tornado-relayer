@@ -1,5 +1,4 @@
 const { instances, netId } = require('./config')
-const { poseidon } = require('@tornado/circomlib')
 const { toBN, toChecksumAddress, BN, fromWei, isAddress, toWei } = require('web3-utils')
 
 const addressMap = new Map()
@@ -16,8 +15,6 @@ for (const [currency, { instanceAddress, symbol, decimals }] of Object.entries(i
   )
 }
 
-const sleep = ms => new Promise(res => setTimeout(res, ms))
-
 function getInstance(address) {
   const key = `${netId}_${toChecksumAddress(address)}`
   if (addressMap.has(key)) {
@@ -26,9 +23,6 @@ function getInstance(address) {
     throw new Error('Unknown contact address')
   }
 }
-
-const poseidonHash = items => toBN(poseidon(items).toString())
-const poseidonHash2 = (a, b) => poseidonHash([a, b])
 
 function setSafeInterval(func, interval) {
   func()
@@ -126,8 +120,6 @@ const readRelayerErrors = async redis => {
 module.exports = {
   getInstance,
   setSafeInterval,
-  poseidonHash2,
-  sleep,
   when,
   fromDecimals,
   toBN,

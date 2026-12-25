@@ -5,7 +5,6 @@
   "scripts": {
     "server": "node src/server.js",
     "worker": "node src/worker",
-    "treeWatcher": "node src/treeWatcher",
     "priceWatcher": "node src/priceWatcher",
     "healthWatcher": "node src/healthWatcher",
     "eslint": "eslint --ext .js --ignore-path .gitignore .",
@@ -14,14 +13,11 @@
     "lint": "yarn eslint && yarn prettier:check",
     "test": "mocha",
     "build": "docker build -t tornadocash/relayer:mainnet-v4 .",
-    "start": "docker-compose up -d redis && concurrently \"yarn server\" \"yarn priceWatcher\" \"yarn treeWatcher\" \"yarn worker\" \"yarn healthWatcher\""
+    "start": "docker-compose up -d redis && concurrently \"yarn server\" \"yarn priceWatcher\" \"yarn worker\" \"yarn healthWatcher\""
   },
   "author": "tornado.cash",
   "license": "MIT",
   "dependencies": {
-    "@tornado/anonymity-mining": "^2.1.5",
-    "@tornado/circomlib": "^0.0.21",
-    "@tornado/fixed-merkle-tree": "^0.6.1",
     "@tornado/tornado-config": "^2.0.0",
     "@tornado/tornado-oracles": "^2.1.0",
     "@tornado/tx-manager": "^0.4.9",

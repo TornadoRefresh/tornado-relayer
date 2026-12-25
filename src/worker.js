@@ -1,20 +1,14 @@
-const fs = require('fs')
-const MerkleTree = require('@tornado/fixed-merkle-tree')
 const { TornadoFeeOracleV4 } = require('@tornado/tornado-oracles')
-const { Utils, Controller } = require('@tornado/anonymity-mining')
 
-const swapABI = require('../abis/swap.abi.json')
-const miningABI = require('../abis/mining.abi.json')
 const tornadoABI = require('../abis/tornadoABI.json')
 const tornadoProxyABI = require('../abis/tornadoProxyABI.json')
 const { queue } = require('./queue')
 const {
-  poseidonHash2,
   getInstance,
   isAddress,
-  sleep,
   toBN,
   toWei,
+  fromWei,
   toChecksumAddress,
   RelayerError,
   logRelayerError,
@@ -23,32 +17,28 @@ const { jobType, status } = require('./constants')
 const {
   torn,
   netId,
-  gasLimits,
   privateKey,
   httpRpcUrl,
   oracleRpcUrl,
-  miningServiceFee,
   tornadoServiceFee,
   tornadoGoerliProxy,
+  tornadoRouter,
   rewardAccount,
 } = require('./config')
 const resolver = require('./modules/resolver')
 const { TxManager } = require('@tornado/tx-manager')
-const { redis, redisSubscribe } = require('./modules/redis')
+const { redis } = require('./modules/redis')
 const getWeb3 = require('./modules/web3')
 
 let web3
 let currentTx
 let currentJob
-let tree
 let txManager
-let controller
-let swap
-let minerContract
 let lastWithdrawalQuoteGasPrice
 const MAINNET_GLAMSTERDAM_GAS_LIMIT = 800000
 const MAINNET_MIN_PRIORITY_GWEI = 0.05
 const MAX_WITHDRAWAL_GAS_LIMIT = 2000000
+const MAX_REFUND = toBN(toWei('0.1')) // relayer pays the refund in ETH from its own balance
 
 function parseMaxGasPriceConfig() {
   const raw = process.env.MAX_GAS_PRICE
@@ -139,36 +129,6 @@ class MainnetGlamsterdamFeeOracleV4 extends TornadoFeeOracleV4 {
 
 const feeOracle = new MainnetGlamsterdamFeeOracleV4(netId, oracleRpcUrl)
 
-async function fetchTree() {
-  const elements = await redis.get('tree:elements')
-  const convert = (_, val) => (typeof val === 'string' ? toBN(val) : val)
-  tree = MerkleTree.deserialize(JSON.parse(elements, convert), poseidonHash2)
-
-  if (currentTx && currentJob && ['MINING_REWARD', 'MINING_WITHDRAW'].includes(currentJob.data.type)) {
-    const { proof, args } = currentJob.data
-    if (toBN(args.account.inputRoot).eq(toBN(tree.root()))) {
-      console.log('Account root is up to date. Skipping Root Update operation...')
-      return
-    } else {
-      console.log('Account root is outdated. Starting Root Update operation...')
-    }
-
-    const update = await controller.treeUpdate(args.account.outputCommitment, tree)
-
-    const minerAddress = await resolver.resolve(torn.miningV2.address)
-    const instance = new web3.eth.Contract(miningABI, minerAddress)
-    const data =
-      currentJob.data.type === 'MINING_REWARD'
-        ? instance.methods.reward(proof, args, update.proof, update.args).encodeABI()
-        : instance.methods.withdraw(proof, args, update.proof, update.args).encodeABI()
-    await currentTx.replace({
-      to: minerAddress,
-      data,
-    })
-    console.log('replaced pending tx')
-  }
-}
-
 async function start() {
   try {
     await clearErrors()
@@ -188,16 +148,6 @@ async function start() {
       gasPriceOracleConfig:
         netId === 1 ? { chainId: netId, minPriority: MAINNET_MIN_PRIORITY_GWEI } : { chainId: netId },
     })
-    swap = new web3.eth.Contract(swapABI, await resolver.resolve(torn.rewardSwap.address))
-    minerContract = new web3.eth.Contract(miningABI, await resolver.resolve(torn.miningV2.address))
-    redisSubscribe.subscribe('treeUpdate', fetchTree)
-    await fetchTree()
-    const provingKeys = {
-      treeUpdateCircuit: require('../keys/TreeUpdate.json'),
-      treeUpdateProvingKey: fs.readFileSync('./keys/TreeUpdate_proving_key.bin').buffer,
-    }
-    controller = new Controller({ provingKeys })
-    await controller.init()
     queue.process(processJob)
     console.log('Worker started')
   } catch (e) {
@@ -207,15 +157,15 @@ async function start() {
 }
 
 function checkFee({ data }) {
-  if (data.type === jobType.TORNADO_WITHDRAW) {
-    return checkTornadoFee(data)
-  }
-  return checkMiningFee(data)
+  return checkTornadoFee(data, { gasPriceOverride: lastWithdrawalQuoteGasPrice })
 }
 
 async function checkTornadoFee({ args, contract }, feeCheckOptions = {}) {
   const { currency, amount, decimals } = getInstance(contract)
   const [userProvidedFee, refund] = [args[4], args[5]]
+  if (toBN(refund).gt(MAX_REFUND)) {
+    throw new RelayerError('Refund is too high', 0)
+  }
 
   const ethPrice = await redis.hget('prices', currency)
   if (
@@ -250,44 +200,16 @@ async function checkTornadoFee({ args, contract }, feeCheckOptions = {}) {
   }
 }
 
-async function checkMiningFee({ args }) {
-  const gasPrice = await feeOracle.getGasPrice()
-  const ethPrice = await redis.hget('prices', 'torn')
-  const isMiningReward = currentJob.data.type === jobType.MINING_REWARD
-  const providedFee = isMiningReward ? toBN(args.fee) : toBN(args.extData.fee)
-
-  const expense = toBN(gasPrice).mul(toBN(gasLimits[currentJob.data.type]))
-  const expenseInTorn = expense.mul(toBN(1e18)).div(toBN(ethPrice))
-  // todo make aggregator for ethPrices and rewardSwap data
-  const balance = await swap.methods.tornVirtualBalance().call()
-  const poolWeight = await swap.methods.poolWeight().call()
-  const expenseInPoints = Utils.reverseTornadoFormula({ balance, tokens: expenseInTorn, poolWeight })
-  /* eslint-disable */
-  const serviceFeePercent = isMiningReward
-    ? toBN(0)
-    : toBN(args.amount)
-        .sub(providedFee) // args.amount includes fee
-        .mul(toBN(parseInt(miningServiceFee * 1e10)))
-        .div(toBN(1e10 * 100))
-  /* eslint-enable */
-  const desiredFee = expenseInPoints.add(serviceFeePercent) // in points
-  console.log(
-    'user provided fee, desired fee, serviceFeePercent',
-    providedFee.toString(),
-    desiredFee.toString(),
-    serviceFeePercent.toString(),
-  )
-  if (toBN(providedFee).lt(desiredFee)) {
-    throw new RelayerError('Provided fee is not enough. Probably it is a Gas Price spike, try to resubmit.')
-  }
-}
-
 async function getProxyContract() {
   let proxyAddress
   if (netId === 5) {
     proxyAddress = tornadoGoerliProxy
   } else {
     proxyAddress = await resolver.resolve(torn.tornadoRouter.address)
+    // Address comes from RPC, wrong one would receive the refund and gas of the relayer
+    if (netId === 1 && toChecksumAddress(proxyAddress) !== tornadoRouter) {
+      throw new RelayerError(`Unexpected Tornado router address: ${proxyAddress}`)
+    }
   }
   const contract = new web3.eth.Contract(tornadoProxyABI, proxyAddress)
 
@@ -333,6 +255,10 @@ async function getTxObject({ data }) {
       feeOracle.getGasPriceParams(),
       feeOracle.getGasLimit(incompleteTx, 'relayer_withdrawal'),
     ])
+    // Oracle silently falls back to legacy gas price from third-party sites or to hardcoded one
+    if (netId === 1 && !gasPriceParams.maxFeePerGas) {
+      throw new RelayerError('Unable to fetch gas price', 0)
+    }
     const { wei: maxGasPriceWei } = parseMaxGasPriceConfig()
     const txGasFields = { gasLimit }
     lastWithdrawalQuoteGasPrice = gasPriceParams.gasPrice || gasPriceParams.maxFeePerGas || null
@@ -357,37 +283,15 @@ async function getTxObject({ data }) {
     }
 
     return Object.assign(txGasFields, incompleteTx)
-  } else {
-    const method = data.type === jobType.MINING_REWARD ? 'reward' : 'withdraw'
-    const calldata = minerContract.methods[method](data.proof, data.args).encodeABI()
-    return {
-      to: minerContract._address,
-      data: calldata,
-      gasLimit: gasLimits[data.type],
-    }
-  }
-}
-
-async function isOutdatedTreeRevert(receipt, currentTx) {
-  try {
-    await web3.eth.call(currentTx.tx, receipt.blockNumber)
-    console.log('Simulated call successful')
-    return false
-  } catch (e) {
-    console.log('Decoded revert reason:', e.message)
-    return (
-      e.message.indexOf('Outdated account merkle root') !== -1 ||
-      e.message.indexOf('Outdated tree update merkle root') !== -1
-    )
   }
 }
 
 async function processJob(job) {
   try {
+    currentJob = job
     if (!jobType[job.data.type]) {
       throw new RelayerError(`Unknown job type: ${job.data.type}`)
     }
-    currentJob = job
     await updateStatus(status.ACCEPTED)
     console.log(`Start processing a new ${job.data.type} job #${job.id}`)
     await submitTx(job)
@@ -415,10 +319,11 @@ async function checkRevert(tx) {
   }
 }
 
-async function submitTx(job, retry = 0) {
+async function submitTx(job) {
   await checkRecipient(job)
-  await checkFee(job)
+  // Fee is checked against the same gas price that the transaction is sent with
   const tx = await getTxObject(job)
+  await checkFee(job)
   const estimatedGas = await checkRevert(tx)
   if (job.data.type === jobType.TORNADO_WITHDRAW && netId === 1) {
     if (estimatedGas > MAX_WITHDRAWAL_GAS_LIMIT) {
@@ -437,11 +342,16 @@ async function submitTx(job, retry = 0) {
     )
     tx.gasLimit = targetGasLimit
   }
-  currentTx = await txManager.createTx(tx)
-
-  if (job.data.type !== jobType.TORNADO_WITHDRAW) {
-    await fetchTree()
+  // TxManager raises gas price on resubmits and on RPC errors, keep it close to the one the fee was checked with
+  const { gwei: maxGasPrice, wei: maxGasPriceWei } = parseMaxGasPriceConfig()
+  txManager.config.MAX_GAS_PRICE = maxGasPrice
+  if (job.data.type === jobType.TORNADO_WITHDRAW && netId === 1) {
+    const bumpLimit = toBN(lastWithdrawalQuoteGasPrice)
+      .muln(3)
+      .add(toBN(toWei('5', 'gwei')))
+    if (bumpLimit.lt(maxGasPriceWei)) txManager.config.MAX_GAS_PRICE = fromWei(bumpLimit, 'gwei')
   }
+  currentTx = await txManager.createTx(tx)
 
   try {
     const receipt = await currentTx
@@ -459,35 +369,11 @@ async function submitTx(job, retry = 0) {
     if (receipt.status === 1) {
       await updateStatus(status.CONFIRMED)
     } else {
-      if (job.data.type !== jobType.TORNADO_WITHDRAW && (await isOutdatedTreeRevert(receipt, currentTx))) {
-        if (retry < 3) {
-          await updateStatus(status.RESUBMITTED)
-          await submitTx(job, retry + 1)
-        } else {
-          throw new RelayerError('Tree update retry limit exceeded')
-        }
-      } else {
-        throw new RelayerError('Submitted transaction failed')
-      }
+      throw new RelayerError('Submitted transaction failed')
     }
   } catch (e) {
     // todo this could result in duplicated error logs
-    // todo handle a case where account tree is still not up to date (wait and retry)?
-    if (
-      job.data.type !== jobType.TORNADO_WITHDRAW &&
-      (e.message.indexOf('Outdated account merkle root') !== -1 ||
-        e.message.indexOf('Outdated tree update merkle root') !== -1)
-    ) {
-      if (retry < 5) {
-        await sleep(3000)
-        console.log('Tree is still not up to date, resubmitting')
-        await submitTx(job, retry + 1)
-      } else {
-        throw new RelayerError('Tree update retry limit exceeded')
-      }
-    } else {
-      throw new RelayerError(`Revert by smart contract ${e.message}`)
-    }
+    throw new RelayerError(`Revert by smart contract ${e.message}`)
   }
 }
 

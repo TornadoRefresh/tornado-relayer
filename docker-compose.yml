@@ -59,16 +59,6 @@ services:
       nginx_proxy_read_timeout: 600
     depends_on: [redis]
 
-  eth-treeWatcher:
-    image: tornadocash/relayer:mainnet-v4
-    restart: always
-    command: treeWatcher
-    env_file: .env
-    environment:
-      NET_ID: 1
-      REDIS_URL: redis://redis/0
-    depends_on: [redis, eth-server]
-
   eth-priceWatcher:
     image: tornadocash/relayer:mainnet-v4
     restart: always

@@ -39,8 +39,8 @@ __DEPLOYMENT__
   - Set `VIRTUAL_HOST` and `LETSENCRYPT_HOST` to your domain address
     - add a A  record DNS record with the value assigned to your instance IP address to configure the domain
   - Set `RELAYER_FEE` to what you would like to charge as your fee (remember 0.3% is deducted from your staked relayer balance)
-  - Set `RPC_URL` to a non-censoring RPC endpoint (You can [run your own](https://github.com/feshchenkod/rpc-nodes), or use a [free option](https://chainnodes.org/))
-  - Set `ORACLE_RPC_URL` to an Ethereum native RPC endpoint
+  - Set `HTTP_RPC_URL` to a non-censoring RPC endpoint (You can [run your own](https://github.com/feshchenkod/rpc-nodes), or use a [free option](https://chainnodes.org/))
+  - Set `ORACLE_RPC_URL` to an Ethereum Mainnet RPC endpoint, token and gas prices are read from it (for a mainnet relayer it can be the same as `HTTP_RPC_URL`)
 
 4. Uncomment the `env_file` lines (remove `# `) for the associated network services in `docker-compose.yml`
 5. Build and deploy the docker source by specifying the network through:
